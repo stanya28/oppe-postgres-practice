@@ -53,8 +53,19 @@ if [ ! -f "$PGDATA_DIR/PG_VERSION" ]; then
 fi
 
 # 4. Start the server if it is not accepting connections.
-#    (pg_ctl itself clears a stale lock file left behind by a lab restart.)
+#    When the lab restarts, the old server is gone but its lock files stay behind,
+#    and the old process ID may now belong to another program. Remove a lock file
+#    if no PostgreSQL process with that ID is running.
+clear_stale_lock() {  # lock file
+  [ -f "$1" ] || return 0
+  local pid; pid="$(head -1 "$1" 2>/dev/null | tr -dc '0-9')"
+  if [ -z "$pid" ] || ! grep -qa postgres "/proc/$pid/cmdline" 2>/dev/null; then
+    rm -f "$1"
+  fi
+}
 if ! pg_isready -q -h localhost -p $PORT; then
+  clear_stale_lock "$PGDATA_DIR/postmaster.pid"
+  clear_stale_lock "/tmp/.s.PGSQL.$PORT.lock"
   say "Starting PostgreSQL..."
   as_pg "pg_ctl -D '$PGDATA_DIR' -o \"-p $PORT -k /tmp -c listen_addresses=localhost\" -l '$PGDATA_DIR/server.log' -w -t 60 start >/dev/null"
   for i in $(seq 1 30); do pg_isready -q -h localhost -p $PORT && break; sleep 1; done
