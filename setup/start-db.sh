@@ -53,13 +53,16 @@ if [ ! -f "$PGDATA_DIR/PG_VERSION" ]; then
 fi
 
 # 4. Start the server if it is not accepting connections.
-#    When the lab restarts, the old server is gone but its lock files stay behind,
-#    and the old process ID may now belong to another program. Remove a lock file
-#    if no PostgreSQL process with that ID is running.
+#    When the lab is reopened, the old server has been killed but its lock files
+#    stay behind, pointing at a dead ("zombie") process or at an ID that now
+#    belongs to another program. PostgreSQL then refuses to start, so remove a
+#    lock file unless a live PostgreSQL process with that ID is still running.
 clear_stale_lock() {  # lock file
   [ -f "$1" ] || return 0
   local pid; pid="$(head -1 "$1" 2>/dev/null | tr -dc '0-9')"
-  if [ -z "$pid" ] || ! grep -qa postgres "/proc/$pid/cmdline" 2>/dev/null; then
+  if [ -z "$pid" ] \
+     || ! grep -qa postgres "/proc/$pid/cmdline" 2>/dev/null \
+     || grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null; then
     rm -f "$1"
   fi
 }
@@ -67,7 +70,8 @@ if ! pg_isready -q -h localhost -p $PORT; then
   clear_stale_lock "$PGDATA_DIR/postmaster.pid"
   clear_stale_lock "/tmp/.s.PGSQL.$PORT.lock"
   say "Starting PostgreSQL..."
-  as_pg "pg_ctl -D '$PGDATA_DIR' -o \"-p $PORT -k /tmp -c listen_addresses=localhost\" -l '$PGDATA_DIR/server.log' -w -t 60 start >/dev/null"
+  # setsid: run the server in its own session so closing a terminal does not stop it
+  as_pg "setsid pg_ctl -D '$PGDATA_DIR' -o \"-p $PORT -k /tmp -c listen_addresses=localhost\" -l '$PGDATA_DIR/server.log' -w -t 60 start >/dev/null 2>&1 < /dev/null"
   for i in $(seq 1 30); do pg_isready -q -h localhost -p $PORT && break; sleep 1; done
 fi
 if ! pg_isready -q -h localhost -p $PORT; then
@@ -90,12 +94,20 @@ done
 
 # 6. Connection settings used by the OPPE questions (PGUSER, PGPASSWORD, PGHOST, PGPORT).
 #    Saved in ~/.oppe-pg-env, which every terminal (and the test checker) loads.
+#    In an interactive terminal it also restarts the database if it is not
+#    running (for example after the lab was closed and reopened).
 cat > "$HOME/.oppe-pg-env" <<EOF
 export PATH="$PGBIN:\$PATH"
 export PGUSER=$DB_USER
 export PGPASSWORD=$DB_PASS
 export PGHOST=localhost
 export PGPORT=$PORT
+case "\$-" in *i*)
+  if [ -z "\$OPPE_DB_STARTING" ] && ! pg_isready -q -h localhost -p $PORT 2>/dev/null \\
+     && [ -f "$SETUP_DIR/start-db.sh" ]; then
+    OPPE_DB_STARTING=1 bash "$SETUP_DIR/start-db.sh"
+  fi ;;
+esac
 EOF
 if ! grep -q "oppe-pg-env" "$HOME/.bashrc" 2>/dev/null; then
   printf '\n# OPPE practice database\n[ -f "$HOME/.oppe-pg-env" ] && . "$HOME/.oppe-pg-env"\n' >> "$HOME/.bashrc"
