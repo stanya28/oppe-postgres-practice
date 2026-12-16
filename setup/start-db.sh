@@ -11,13 +11,21 @@ DB_PASS=postgres
 say() { echo "[db-setup] $*"; }
 
 # 1. Find PostgreSQL (install it if it is missing)
-find_pgbin() { ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1; }
+# Lab machines have no admin rights, so PostgreSQL is installed for this user
+# from the 'pgserver' Python package, which ships the official PostgreSQL 16 programs.
+find_pgbin() {
+  local d
+  d="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
+  if [ -z "$d" ]; then
+    d="$(python3 -c 'import os, pgserver; print(os.path.join(os.path.dirname(pgserver.__file__), "pginstall", "bin"))' 2>/dev/null)"
+  fi
+  [ -n "$d" ] && [ -x "$d/pg_ctl" ] && echo "$d"
+}
 PGBIN="$(find_pgbin)"
 if [ -z "$PGBIN" ]; then
-  say "PostgreSQL not found, installing it (this takes about a minute)..."
-  SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
-  $SUDO apt-get update -qq >/dev/null 2>&1
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql >/dev/null 2>&1
+  say "Installing PostgreSQL (first start only, about 30 seconds)..."
+  python3 -m pip install -q --user pgserver psycopg2-binary >/dev/null 2>&1 \
+    || python3 -m pip install -q --user --break-system-packages pgserver psycopg2-binary >/dev/null 2>&1
   PGBIN="$(find_pgbin)"
 fi
 if [ -z "$PGBIN" ]; then
@@ -44,10 +52,17 @@ if [ ! -f "$PGDATA_DIR/PG_VERSION" ]; then
   as_pg "initdb -D '$PGDATA_DIR' -U $DB_USER --auth=trust >/dev/null"
 fi
 
-# 4. Start the server if it is not running
-if ! as_pg "pg_ctl -D '$PGDATA_DIR' status >/dev/null 2>&1"; then
+# 4. Start the server if it is not accepting connections.
+#    (pg_ctl itself clears a stale lock file left behind by a lab restart.)
+if ! pg_isready -q -h localhost -p $PORT; then
   say "Starting PostgreSQL..."
-  as_pg "pg_ctl -D '$PGDATA_DIR' -o \"-p $PORT -k /tmp -c listen_addresses=localhost\" -l '$PGDATA_DIR/server.log' -w start >/dev/null"
+  as_pg "pg_ctl -D '$PGDATA_DIR' -o \"-p $PORT -k /tmp -c listen_addresses=localhost\" -l '$PGDATA_DIR/server.log' -w -t 60 start >/dev/null"
+  for i in $(seq 1 30); do pg_isready -q -h localhost -p $PORT && break; sleep 1; done
+fi
+if ! pg_isready -q -h localhost -p $PORT; then
+  say "ERROR: PostgreSQL did not start. Details:"
+  tail -5 "$PGDATA_DIR/server.log" 2>/dev/null
+  exit 1
 fi
 
 PSQL="psql -h localhost -p $PORT -U $DB_USER -v ON_ERROR_STOP=1 -q"
@@ -62,23 +77,24 @@ for DB in university flisdb library; do
   fi
 done
 
-# 6. Connection settings used by the OPPE questions (PGUSER, PGPASSWORD, PGHOST, PGPORT)
-if ! grep -q "OPPE practice database" "$HOME/.bashrc" 2>/dev/null; then
-  cat >> "$HOME/.bashrc" <<EOF
-
-# OPPE practice database
+# 6. Connection settings used by the OPPE questions (PGUSER, PGPASSWORD, PGHOST, PGPORT).
+#    Saved in ~/.oppe-pg-env, which every terminal (and the test checker) loads.
+cat > "$HOME/.oppe-pg-env" <<EOF
+export PATH="$PGBIN:\$PATH"
 export PGUSER=$DB_USER
 export PGPASSWORD=$DB_PASS
 export PGHOST=localhost
 export PGPORT=$PORT
 EOF
+if ! grep -q "oppe-pg-env" "$HOME/.bashrc" 2>/dev/null; then
+  printf '\n# OPPE practice database\n[ -f "$HOME/.oppe-pg-env" ] && . "$HOME/.oppe-pg-env"\n' >> "$HOME/.bashrc"
 fi
 
 # 7. psycopg2 for the Python questions
 if command -v python3 >/dev/null 2>&1 && ! python3 -c "import psycopg2" 2>/dev/null; then
   say "Installing psycopg2 for Python..."
-  python3 -m pip install -q psycopg2-binary >/dev/null 2>&1 \
-    || python3 -m pip install -q --break-system-packages psycopg2-binary >/dev/null 2>&1
+  python3 -m pip install -q --user psycopg2-binary >/dev/null 2>&1 \
+    || python3 -m pip install -q --user --break-system-packages psycopg2-binary >/dev/null 2>&1
 fi
 
 say "PostgreSQL is ready. Databases: university, flisdb, library"
